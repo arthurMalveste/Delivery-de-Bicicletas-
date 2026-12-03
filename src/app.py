@@ -112,15 +112,6 @@ def legenda_sn(v, casas):
                    "os de um mesmo lado de quarteirão ficam representados por um único ponto no mapa.")
 
 
-def seletor_origem(casas):
-    """A loja (padrão) ou qualquer endereço, num campo só com busca. Devolve o id do vértice."""
-    rotulos = {LOJA_ID: f"Loja {LOJA_NOME} ({LOJA_RUA.title()}, {LOJA_NUMERO}) · padrão"} | {f"h{i}": r for i, r in opcoes_endereco(casas).items()}
-    v = st.selectbox("Endereço de origem", list(rotulos), key="origem", format_func=rotulos.get,
-                     help="Digite para filtrar: parte do nome da rua, o número ou o bairro.")
-    legenda_sn(v, casas)
-    return v
-
-
 def seletor_destino(casas, vertices):
     """Destino por endereço ou pelo ID do vértice; devolve o id do vértice ou None."""
     forma = st.radio("Buscar por", ["Endereço", "ID do vértice"], horizontal=True, key="destino-forma")
@@ -176,41 +167,22 @@ def confirmar_casa(v, casas):
     st.write("Você está selecionando:")
     st.markdown(f"#### {rotulo_vertice(v, casas)}")
     legenda_sn(v, casas)
-    st.write("É esse mesmo? Usar este endereço como:")
-    origem, destino, cancelar = st.columns(3)
-    if origem.button("Origem", icon=":material/trip_origin:", type="primary", width="stretch"):
-        st.session_state["_aplicar"] = ("origem", v)
-        st.rerun()
-    if destino.button("Destino", icon=":material/flag:", type="primary", width="stretch"):
-        st.session_state["_aplicar"] = ("destino", v)
+    st.write(f"É esse mesmo? A rota sai da loja **{LOJA_NOME}** até este endereço.")
+    destino, cancelar = st.columns(2)
+    if destino.button("Usar como destino", icon=":material/flag:", type="primary", width="stretch"):
+        st.session_state["_aplicar"] = v
         st.rerun()
     if cancelar.button("Cancelar", width="stretch"):
         st.rerun()
 
 
 def aplicar_confirmacao(casas):
-    """Antes de desenhar os campos: põe a casa confirmada no campo de origem ou de destino."""
-    papel, v = st.session_state.pop("_aplicar", (None, None))
-    if papel == "origem":
-        st.session_state["origem"] = v
-    elif papel == "destino":
+    """Antes de desenhar os campos: põe a casa confirmada no campo de destino."""
+    v = st.session_state.pop("_aplicar", None)
+    if v:
         st.session_state["destino-forma"] = "Endereço"
         st.session_state["destino-casa"] = v
-    if papel:
-        st.toast(f"{papel.capitalize()} definida: {rotulo_vertice(v, casas)}")
-
-
-def com_saida_da_origem(grafos, arestas, rua_casa, origem):
-    """Casa como origem: como a loja (grafo.py), ela sai para os mesmos nós de rua que a ligam, com a mesma
-    distância e sem nível. Só para este cálculo; o grafo do grupo não é alterado."""
-    if origem == LOJA_ID:
-        return grafos, arestas
-    saida = rua_casa[rua_casa.v == origem]
-    novas = pd.DataFrame(dict(u=origem, v=saida.u.values, tipo="saída da casa", comprimento=saida.comprimento.values,
-                              inclinacao=float("nan"), nivel=None, multiplicador=1.0,
-                              peso=saida.comprimento.values)).set_index(["u", "v"])
-    grafos = {k: {**g, origem: list(zip(saida.u, saida.comprimento))} for k, g in grafos.items()}
-    return grafos, pd.concat([arestas, novas])
+        st.toast(f"Destino definido: {rotulo_vertice(v, casas)}")
 
 
 def resumo_rota(rota, arestas):
@@ -319,11 +291,7 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
         desenhar_rota(m, modo, rota, arestas, coord)
 
     etapa("Marcando a origem e o destino…")
-    if origem != LOJA_ID:  # a loja continua visível, discreta, quando não é a origem
-        folium.Marker(list(loja), tooltip=f"Loja {LOJA_NOME}",
-                      icon=folium.Icon(color="gray", icon="shopping-cart", prefix="fa")).add_to(m)
-    marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green",
-             "shopping-cart" if origem == LOJA_ID else "bicycle")
+    marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green", "shopping-cart")
     if destino:
         marcador(m, coord(destino), "Destino", rotulo_curto(destino, casas), "red", "flag-checkered")
 
@@ -426,22 +394,18 @@ def ajuda():
     st.markdown("""
 ### Como usar a interface
 
-**1. Escolha a origem e o destino** (barra lateral). A origem padrão é a loja (Luminarie Residence),
-mas pode ser qualquer endereço.
+**1. Escolha o destino** (barra lateral). A origem é sempre a loja (Luminarie Residence).
 - *Endereço*: um campo só, no formato "RUA, número · Bairro". Clique nele e digite parte do nome da rua,
   o número ou o bairro para filtrar. A lista tem só os endereços que existem na base do IBGE (CNEFE 2022).
-- *ID do vértice* (só destino): digite o ID de qualquer vértice (h45 = casa 45, c104 = centro, e… = esquina).
+- *ID do vértice*: digite o ID de qualquer vértice (h45 = casa 45, c104 = centro, e… = esquina).
 - *Clique no mapa*: clique sobre uma casa (ponto laranja). Abre uma janela mostrando o endereço da casa
-  clicada; confirme se ela será a **origem** ou o **destino**, ou cancele. Nada muda sem confirmar.
+  clicada; confirme com **Usar como destino** ou cancele. Nada muda sem confirmar.
   Se o clique cair longe de qualquer casa (mais de 20 m), aparece um aviso: aproxime o mapa e tente de novo.
 
 A melhor rota é calculada na hora pelo **Dijkstra do grupo** e desenhada no mapa como uma **linha azul
-tracejada**, que se move e tem setas (➤) no sentido da origem para o destino. A origem tem um marcador verde
-(carrinho para a loja, bicicleta para uma casa) e o destino um marcador vermelho com bandeira, ambos com
-rótulo. Passe o mouse sobre um trecho da rota para ver distância, inclinação, nível e peso.
+tracejada**, que se move e tem setas (➤) no sentido da loja para o destino. A loja (origem) tem um marcador
+verde com carrinho e o destino um marcador vermelho com bandeira, ambos com rótulo. Passe o mouse sobre um trecho da rota para ver distância, inclinação, nível e peso.
 Ao lado do mapa aparecem a distância, o custo e os metros em cada nível; abaixo, "Passo a passo da rota".
-
-Quando a origem é uma casa, ela sai para os mesmos nós de rua que a ligam ao grafo, como a loja.
 
 **Comparar com a rota só por distância** (barra lateral) desenha, numa linha rosa fina, a rota que ignora
 os níveis (multiplicador 1,0 em tudo), para ver quando a dificuldade muda o caminho.
@@ -457,7 +421,7 @@ os níveis (multiplicador 1,0 em tudo), para ver quando a dificuldade muda o cam
 passe o mouse sobre um ponto para ver detalhes (ID e altitude do vértice, comprimento do trecho,
 endereço da casa, nível e peso de cada trecho da rota). O marcador verde é a loja e o vermelho é o destino.
 
-**5. Acompanhe o carregamento.** Quando o mapa precisa ser refeito (nova origem ou destino, outro fundo ou
+**5. Acompanhe o carregamento.** Quando o mapa precisa ser refeito (novo destino, outro fundo ou
 outras camadas), aparece "Montando o mapa…" com um círculo girando; da primeira vez leva alguns segundos.
 Clicar numa casa não recarrega o mapa: só abre a confirmação. Voltar a uma combinação já vista é instantâneo.
 
@@ -470,10 +434,9 @@ Clicar numa casa não recarrega o mapa: só abre a confirmação. Voltar a uma c
 | Ponto roxo | Coordenada original do IBGE (camada "Ajuste das casas") |
 | Linha | **Trecho** de rua entre dois vértices |
 | Linha fina | **Aresta rua → casa**: liga o nó de rua à casa (só nesse sentido) |
-| Azul tracejado com setas ➤ | **Rota** escolhida, no sentido origem → destino |
-| Marcador verde | **Origem** (carrinho = loja, bicicleta = casa) |
+| Azul tracejado com setas ➤ | **Rota**, no sentido loja → destino |
+| Marcador verde com carrinho | **Origem**: a loja |
 | Marcador vermelho com bandeira | **Destino** |
-| Marcador cinza | Loja, quando ela não é a origem |
 | Rosa fino | Rota só por distância (comparação) |
 
 ### Níveis de dificuldade (na dica de cada trecho e no painel ao lado do mapa)
@@ -482,7 +445,7 @@ Clicar numa casa não recarrega o mapa: só abre a confirmação. Voltar a uma c
 | Fácil | Descida ou plano, inclinação abaixo de 2% | 0,9 × distância |
 | Moderado | Subida de 2% a 5% | 1,0 × distância |
 | Difícil | Subida acima de 5% | 1,1 × distância |
-| Sem nível | Saída da origem ou chegada na casa | distância |
+| Sem nível | Saída da loja ou chegada na casa | distância |
 
 ### Como o peso é calculado
 Cada aresta tem peso **w(u, v) = d · m(nível(u, v))**, em que d é a distância em metros e m o multiplicador
@@ -516,10 +479,9 @@ def main():
 
     with st.sidebar:
         aplicar_confirmacao(casas)
-        st.info("Dica: **clique numa casa do mapa** para escolhê-la como origem ou destino.", icon=":material/touch_app:")
-        st.header("Origem")
-        origem = seletor_origem(casas)
+        st.info("Dica: **clique numa casa do mapa** para escolhê-la como destino.", icon=":material/touch_app:")
         st.header("Destino")
+        st.caption(f"Origem fixa: loja **{LOJA_NOME}** ({LOJA_RUA.title()}, {LOJA_NUMERO}).")
         destino = seletor_destino(casas, grafos[True])
 
         st.header("Visualização")
@@ -535,9 +497,9 @@ def main():
             "ajuste": st.checkbox("Ajuste das casas (IBGE → lote)", False),
         }
 
-    grafos, arestas = com_saida_da_origem(grafos, arestas, rua_casa, origem)
+    origem = LOJA_ID  # toda rota sai da loja (escopo do projeto)
     rota, custo, rota_dist = [], INF, None
-    if destino and destino != origem:
+    if destino:
         custo, rota = melhor_rota(grafos[True], origem, destino)
         if comparar and rota:
             rota_dist = melhor_rota(grafos[False], origem, destino)[1]
@@ -550,10 +512,8 @@ def main():
         with col_info:
             if not destino:
                 st.info("Escolha um destino na barra lateral ou clicando numa casa do mapa.")
-            elif destino == origem:
-                st.warning("Origem e destino são o mesmo endereço.")
             elif not rota:
-                st.error("Não há rota da origem até esse destino.")
+                st.error("Não há rota da loja até esse destino.")
             else:
                 painel_rota(rota, custo, rota_dist, arestas)
             with st.expander("Números do grafo"):
