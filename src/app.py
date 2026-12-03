@@ -7,11 +7,14 @@ Reaproveita os dados gerados pelo grupo em data/ e as constantes de config.py. A
 pelo Dijkstra do grupo (dijkstra.py) sobre o grafo com pesos de grafo.py.
 """
 import math
+import threading
+from collections import OrderedDict
 
 import folium
 from folium import plugins
 import pandas as pd
 import streamlit as st
+import streamlit_folium
 from streamlit_folium import st_folium
 
 import grafo
@@ -46,8 +49,13 @@ def _ler(versao):
     return nos, trechos, casas, rua_casa, arestas.set_index(["u", "v"]), grafos, loja
 
 
+def versao_dados():
+    """Datas de modificação dos CSVs: se os dados forem gerados de novo, os caches são refeitos."""
+    return tuple(p.stat().st_mtime_ns for p in (NOS_CSV, ARESTAS_CSV, CASAS_CSV, ARESTAS_CASAS_CSV))
+
+
 def carregar():
-    return _ler(tuple(p.stat().st_mtime_ns for p in (NOS_CSV, ARESTAS_CSV, CASAS_CSV, ARESTAS_CASAS_CSV)))
+    return _ler(versao_dados())
 
 
 def coordenada(v, nos, casas, loja):
@@ -145,11 +153,17 @@ def casa_mais_proxima(lat, lon, casas):
     return f"h{dist.idxmin()}", float(dist.min())
 
 
-def tratar_clique(clique, casas):
-    """Clique no mapa -> casa mais próxima -> janela de confirmação (nada muda sem confirmar)."""
-    if not clique or clique == st.session_state.get("_ultimo_clique"):
+def tratar_clique(estado, chave_mapa, casas):
+    """Clique no mapa -> casa mais próxima -> janela de confirmação (nada muda sem confirmar).
+
+    O estado do mapa continua guardado depois do clique, então cada clique é identificado pelo mapa, pelo
+    contador de cliques em objetos (sobe a cada clique numa casa, mesmo repetido) e pela coordenada."""
+    estado = estado or {}
+    clique = estado.get("last_object_clicked") or estado.get("last_clicked")
+    assinatura = (chave_mapa, estado.get("last_object_clicked_count"), str(estado.get("last_clicked")))
+    if not clique or assinatura == st.session_state.get("_ultimo_clique"):
         return
-    st.session_state["_ultimo_clique"] = clique
+    st.session_state["_ultimo_clique"] = assinatura
     v, dist = casa_mais_proxima(clique["lat"], clique["lng"], casas)
     if dist > RAIO_CLIQUE:
         st.toast("Nenhuma casa nesse ponto. Clique sobre uma casa (ponto laranja); se precisar, aproxime o mapa.")
@@ -323,6 +337,69 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
     return m
 
 
+# ---- Mapa sem recarregar a cada clique -------------------------------------------------------------------
+# O st_folium leva ~5 s para converter este mapa (1.703 casas) em JavaScript, e faz isso em toda execução,
+# inclusive quando só se clicou numa casa. Aqui a conversão é feita uma vez por "conteúdo" de mapa
+# (fundo, camadas, origem, destino, rotas) e guardada; o clique reaproveita o resultado e o navegador,
+# recebendo exatamente os mesmos dados, não redesenha o mapa.
+MAPAS_EM_CACHE = 12
+_trava_conversao = threading.Lock()
+
+
+@st.cache_resource
+def _mapas_convertidos():
+    return OrderedDict()
+
+
+def converter_mapa(mapa, altura, objetos_retornados):
+    """Roda o próprio st_folium, mas captura os argumentos que ele mandaria ao navegador em vez de enviá-los."""
+    capturado = {}
+    with _trava_conversao:
+        original = streamlit_folium._component_func
+        streamlit_folium._component_func = lambda **argumentos: capturado.update(argumentos)
+        try:
+            st_folium(mapa, height=altura, use_container_width=True, returned_objects=objetos_retornados)
+        finally:
+            streamlit_folium._component_func = original
+    for argumento in ("key", "on_change"):  # dependem da chave de quem desenha; refeitos em desenhar_mapa
+        capturado.pop(argumento, None)
+    return capturado
+
+
+def desenhar_mapa(conteudo, montar, chave, altura=650, objetos_retornados=("last_clicked", "last_object_clicked",
+                                                                       "last_object_clicked_count")):
+    """Igual a st_folium(montar(), key=chave), mas sem montar e converter de novo um mapa já convertido."""
+    convertidos = _mapas_convertidos()
+    conteudo = (conteudo, altura, tuple(objetos_retornados))  # o que vai para o navegador também depende disso
+    if conteudo in convertidos:
+        convertidos.move_to_end(conteudo)
+    else:
+        with st.spinner("Montando o mapa…"):
+            convertidos[conteudo] = converter_mapa(montar(), altura, list(objetos_retornados))
+        while len(convertidos) > MAPAS_EM_CACHE:
+            convertidos.popitem(last=False)
+    argumentos = dict(convertidos[conteudo])
+    chave_componente = streamlit_folium.generate_js_hash(argumentos["script"], chave, False)
+
+    def ao_mudar():  # o mesmo que o st_folium faz: o retorno fica em st.session_state[chave]
+        st.session_state[chave] = st.session_state.get(chave_componente, {})
+
+    return streamlit_folium._component_func(**argumentos, key=chave_componente, on_change=ao_mudar)
+
+
+@st.fragment
+def area_do_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_dist, arestas,
+                 comparar):
+    """Só este trecho é reexecutado quando se clica no mapa: a barra lateral e o painel não piscam.
+    O clique abre a confirmação; o mapa só muda depois de confirmar."""
+    chave_mapa = f"mapa-{modo}-{sorted(mostrar.items())}-{origem}-{destino}-{comparar}"
+    tratar_clique(st.session_state.get(chave_mapa), chave_mapa, casas)
+    conteudo = (versao_dados(), modo, tuple(sorted(mostrar.items())), origem, destino, tuple(rota),
+                tuple(rota_dist or ()))
+    desenhar_mapa(conteudo, lambda: construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem,
+                                                    destino, rota, rota_dist, arestas), chave_mapa)
+
+
 def painel_rota(rota, custo, rota_dist, arestas):
     """Números da rota (e da comparação) na coluna ao lado do mapa."""
     tabela = resumo_rota(rota, arestas)
@@ -380,8 +457,9 @@ os níveis (multiplicador 1,0 em tudo), para ver quando a dificuldade muda o cam
 passe o mouse sobre um ponto para ver detalhes (ID e altitude do vértice, comprimento do trecho,
 endereço da casa, nível e peso de cada trecho da rota). O marcador verde é a loja e o vermelho é o destino.
 
-**5. Acompanhe o carregamento.** Ao mudar qualquer opção, aparece o andamento ("Traçando trechos…",
-"Posicionando casas…") e um círculo girando enquanto o mapa é desenhado. É normal levar alguns segundos.
+**5. Acompanhe o carregamento.** Quando o mapa precisa ser refeito (nova origem ou destino, outro fundo ou
+outras camadas), aparece "Montando o mapa…" com um círculo girando; da primeira vez leva alguns segundos.
+Clicar numa casa não recarrega o mapa: só abre a confirmação. Voltar a uma combinação já vista é instantâneo.
 
 ### Legenda do grafo
 | Elemento | O que é |
@@ -457,11 +535,6 @@ def main():
             "ajuste": st.checkbox("Ajuste das casas (IBGE → lote)", False),
         }
 
-    # O clique no mapa já está guardado no estado do componente: tratá-lo aqui abre a confirmação
-    # na hora, sem esperar o mapa ser montado de novo.
-    chave_mapa = f"mapa-{modo}-{sorted(mostrar.items())}-{origem}-{destino}-{comparar}"
-    tratar_clique((st.session_state.get(chave_mapa) or {}).get("last_clicked"), casas)
-
     grafos, arestas = com_saida_da_origem(grafos, arestas, rua_casa, origem)
     rota, custo, rota_dist = [], INF, None
     if destino and destino != origem:
@@ -488,12 +561,8 @@ def main():
                          f"{len(trechos)} trechos de rua (2 arestas cada), {len(rua_casa)} arestas rua → casa.")
 
         with col_mapa:
-            with st.spinner("Montando o mapa…"):
-                mapa = construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota,
-                                      rota_dist, arestas)
-            with st.spinner("Desenhando o mapa na tela…"):
-                st_folium(mapa, use_container_width=True, height=650, returned_objects=["last_clicked"],
-                          key=chave_mapa)
+            area_do_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_dist,
+                         arestas, comparar)
             if rota:
                 with st.expander("Passo a passo da rota"):
                     st.caption(f"{len(rota)} vértices: {' → '.join(rota)}")
