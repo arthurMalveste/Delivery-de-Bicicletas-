@@ -11,7 +11,7 @@ Projeto da disciplina TT001A. Modelamos o bairro **Jardim Senador Vergueiro**, e
 3. Cada vértice recebe sua **altitude** pela API Open Topo Data (modelo SRTM de 30 m).
 4. O usuário escolhe o destino **digitando o endereço** (rua e número), **clicando no mapa** ou **digitando o ID do vértice**.
 5. O Dijkstra calcula a rota de menor custo a partir da loja.
-6. A rota é desenhada em um mapa HTML com fundo de satélite (Folium).
+6. A rota é desenhada sobre o mapa, com fundo de satélite (Folium), numa interface web em Streamlit (ver [Interface](#interface)).
 
 ## Modelagem do grafo
 
@@ -87,8 +87,33 @@ python cnefe.py          # casas posicionadas nos lotes -> data/casas.csv
 python ligar_casas.py    # arestas rua -> casa -> data/arestas_casas.csv
 python grafo.py          # grafo dirigido com níveis e pesos -> data/grafo.csv (e confere a conexidade)
 python validar.py        # Dijkstra x NetworkX, comparação de rotas e simulação à mão -> output/
-streamlit run app.py     # interface
+python -m streamlit run app.py   # interface (ver Interface)
 ```
+
+## Interface
+
+A interface fica em `src/app.py` e só usa o grafo e o Dijkstra do grupo (`grafo.montar` e `dijkstra.melhor_rota`), sem mudar o cálculo. Para rodar, a partir da raiz do projeto:
+
+```
+python -m pip install -r requirements.txt
+python -m streamlit run src/app.py
+```
+
+O navegador abre em `http://localhost:8501`.
+
+- **Origem fixa na loja:** toda rota sai da Luminarie Residence, como no escopo.
+- **Destino**, na barra lateral, de três formas:
+  - *Endereço*: um campo só, no formato "RUA, número · Bairro", com busca ao digitar. Endereços "s/n" (sem número) aparecem com uma legenda explicando.
+  - *ID do vértice*: `h45` (casa), `c104` (centro) ou o id de uma esquina.
+  - *Clique no mapa*: clicar numa casa abre uma janela com ela e as vizinhas mais próximas (até 3, a no máximo 20 m do clique). O usuário escolhe a casa certa e confirma; nada muda sem confirmar.
+- **Rota:** linha azul tracejada e animada, com setas no sentido loja → destino. Passar o mouse sobre um trecho mostra distância, inclinação, nível e peso. Ao lado ficam a distância, o custo e os metros em cada nível; abaixo, o passo a passo.
+- **Comparação:** opção para desenhar também a rota só por distância, em rosa.
+- **Fundo do mapa:** satélite com o grafo por cima, ou só o grafo em fundo branco.
+- **Camadas:** trechos, arestas rua → casa, esquinas, centros, casas e ajuste das casas. As mudanças são aplicadas juntas no botão **Aplicar camadas**.
+- **Legenda** dentro do mapa, só com o que está desenhado.
+- **Aba Ajuda** com o passo a passo de uso, a legenda e a tabela de níveis.
+
+**Desempenho:** cada camada é desenhada como um único GeoJSON em vez de um marcador por ponto, o que diminui o tamanho do mapa e o tempo para montá-lo. O mapa já montado fica em cache, então clicar numa casa ou voltar a uma combinação já vista não remonta o mapa. O modo canvas do Leaflet não é usado porque a animação da rota e as setas precisam de SVG.
 
 ## Ferramentas e dados
 
@@ -98,6 +123,7 @@ streamlit run app.py     # interface
 | CNEFE 2022 (IBGE) | Endereços com rua, número e coordenada: 2.405 registros e 1.703 casas nas ruas do grafo, sendo 359 do Jardim Senador Vergueiro. |
 | Open Topo Data | Altitude dos vértices (SRTM 30 m). |
 | Folium | Desenhar a rota em um mapa HTML com fundo de satélite. |
+| Streamlit + streamlit-folium | Interface web: escolha do destino, mapa interativo e clique numa casa. |
 | NetworkX | Apenas para conferir o nosso Dijkstra, sem substituí-lo. |
 
 O OpenStreetMap não tem o nome "Senador Vergueiro", então o grafo é recortado pela área que contém os endereços do IBGE do bairro (latitude −22,5715 a −22,5625; longitude −47,4304 a −47,4185), mais uma margem. Essa área inclui ruas de bairros vizinhos. Para nenhuma rua do grafo ficar sem casas, entram os endereços de todos os bairros a até 30 m de uma rua do grafo.
@@ -135,4 +161,3 @@ Os parâmetros ficam em `src/config.py`. O arquivo `data/casas.csv` guarda a coo
 ## Em aberto
 
 - Limites dos níveis: a proposta é 2% e 5% de inclinação, a conferir com as inclinações reais do bairro.
-- Clique no mapa: o Folium gera um HTML estático, então o clique não volta sozinho para o Python. Opções: Streamlit com streamlit-folium, rotas pré-calculadas no HTML ou copiar a coordenada do clique.

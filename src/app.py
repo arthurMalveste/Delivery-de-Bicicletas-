@@ -29,10 +29,13 @@ SO_GRAFO = "Só o grafo (fundo branco)"
 COR_RUA = {SATELITE: "#ffd400", SO_GRAFO: "#1f4e79"}
 COR_NO = {"esquina": "red", "centro": "cyan"}
 COR_RUA_CASA = {SATELITE: "#ffffff", SO_GRAFO: "#999999"}  # arestas rua -> casa, discretas
+COR_CASA = "#ff8c00"
+COR_IBGE = "#a000c8"  # ponto original do IBGE (camada "Ajuste das casas")
 COR_ROTA = "#1565c0"            # rota escolhida: azul, tracejada e animada no sentido da entrega
 COR_ROTA_PULSO = "#90caf9"
 COR_ROTA_DISTANCIA = "#e040fb"  # rota só por distância (comparação), linha fina contínua
-RAIO_CLIQUE = 20  # m: o clique escolhe a casa mais próxima, se estiver a até essa distância
+RAIO_CLIQUE = 20  # m: só casas a até essa distância do clique entram na confirmação
+CASAS_NA_CONFIRMACAO = 3  # a mais próxima e até 2 vizinhas, para corrigir um clique impreciso
 TILES_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 
 
@@ -136,12 +139,12 @@ def seletor_destino(casas, vertices):
     return v
 
 
-def casa_mais_proxima(lat, lon, casas):
-    """(vértice "h<id_casa>", distância em m) da casa mais perto do ponto clicado."""
+def casas_proximas(lat, lon, casas, quantas=CASAS_NA_CONFIRMACAO):
+    """[(vértice "h<id_casa>", distância em m), ...] das casas mais perto do clique, até RAIO_CLIQUE."""
     dy = (casas.lat - lat) * 110_540
     dx = (casas.lon - lon) * 111_320 * math.cos(math.radians(lat))
-    dist = (dx ** 2 + dy ** 2) ** 0.5
-    return f"h{dist.idxmin()}", float(dist.min())
+    dist = ((dx ** 2 + dy ** 2) ** 0.5).nsmallest(quantas)
+    return [(f"h{i}", float(d)) for i, d in dist.items() if d <= RAIO_CLIQUE]
 
 
 def tratar_clique(estado, chave_mapa, casas):
@@ -155,17 +158,26 @@ def tratar_clique(estado, chave_mapa, casas):
     if not clique or assinatura == st.session_state.get("_ultimo_clique"):
         return
     st.session_state["_ultimo_clique"] = assinatura
-    v, dist = casa_mais_proxima(clique["lat"], clique["lng"], casas)
-    if dist > RAIO_CLIQUE:
+    candidatas = casas_proximas(clique["lat"], clique["lng"], casas)
+    if not candidatas:
         st.toast("Nenhuma casa nesse ponto. Clique sobre uma casa (ponto laranja); se precisar, aproxime o mapa.")
         return
-    confirmar_casa(v, casas)
+    confirmar_casa(candidatas, casas)
 
 
 @st.dialog("Confirmar endereço", width="medium")
-def confirmar_casa(v, casas):
-    st.write("Você está selecionando:")
-    st.markdown(f"#### {rotulo_vertice(v, casas)}")
+def confirmar_casa(candidatas, casas):
+    """Mostra a casa mais próxima do clique e, se houver, as vizinhas: com o mapa afastado as casas ficam
+    muito juntas e o clique pode pegar a do lado."""
+    if len(candidatas) == 1:
+        v = candidatas[0][0]
+        st.write("Você está selecionando:")
+        st.markdown(f"#### {rotulo_vertice(v, casas)}")
+    else:
+        st.write("Casas mais próximas do clique (a primeira é a mais perto). Escolha a certa:")
+        distancias = dict(candidatas)
+        v = st.radio("Casa", list(distancias), label_visibility="collapsed",
+                     format_func=lambda h: f"{rotulo_vertice(h, casas)} — a {distancias[h]:.0f} m do clique")
     legenda_sn(v, casas)
     st.write(f"É esse mesmo? A rota sai da loja **{LOJA_NOME}** até este endereço.")
     destino, cancelar = st.columns(2)
@@ -229,6 +241,65 @@ def marcador(m, ponto, papel, texto, cor, icone):
                                          offset=(0, -30))).add_to(m)
 
 
+def camada_pontos(m, nome, lats, lons, dicas, cor, raio):
+    """Pontos (casas, nós) como um único GeoJSON de círculos, com a dica de cada um ao passar o mouse."""
+    feicoes = [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [float(lon), float(lat)]},
+                "properties": {"dica": dica}} for lat, lon, dica in zip(lats, lons, dicas)]
+    folium.GeoJson({"type": "FeatureCollection", "features": feicoes}, name=nome,
+                   marker=folium.CircleMarker(radius=raio, color=cor, fill=True, fill_color=cor, fill_opacity=1,
+                                              weight=1),
+                   tooltip=folium.GeoJsonTooltip(fields=["dica"], labels=False)).add_to(m)
+
+
+def camada_linhas(m, nome, segmentos, dicas, estilo):
+    """Segmentos (lon_a, lat_a, lon_b, lat_b) como um único GeoJSON de linhas, com dica ao passar o mouse."""
+    feicoes = [{"type": "Feature", "properties": {"dica": dica},
+                "geometry": {"type": "LineString", "coordinates": [[float(x1), float(y1)], [float(x2), float(y2)]]}}
+               for (x1, y1, x2, y2), dica in zip(segmentos, dicas)]
+    folium.GeoJson({"type": "FeatureCollection", "features": feicoes}, name=nome,
+                   style_function=lambda _: estilo,
+                   tooltip=folium.GeoJsonTooltip(fields=["dica"], labels=False)).add_to(m)
+
+
+def legenda(m, modo, mostrar, rota, rota_distancia):
+    """Quadro no canto do mapa com o que está desenhado agora (só as camadas ligadas). Pode ser recolhido."""
+    def ponto(cor):
+        return f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{cor}"></span>'
+
+    def linha(cor, tracejada=False, espessura=3):
+        estilo = "dashed" if tracejada else "solid"
+        return f'<span style="display:inline-block;width:22px;border-top:{espessura}px {estilo} {cor}"></span>'
+
+    def marcador_legenda(cor):
+        return f'<span style="display:inline-block;width:10px;height:14px;border-radius:50% 50% 50% 0;'                f'transform:rotate(-45deg);background:{cor}"></span>'
+
+    itens = [(marcador_legenda("#72b026"), "Loja (origem)")]
+    if rota:
+        itens += [(marcador_legenda("#d63e2a"), "Destino"), (linha(COR_ROTA, tracejada=True, espessura=4), "Rota (loja → destino)")]
+    if rota_distancia:
+        itens.append((linha(COR_ROTA_DISTANCIA), "Rota só por distância"))
+    if mostrar["trechos"]:
+        itens.append((linha(COR_RUA[modo]), "Trecho de rua"))
+    if mostrar["rua_casa"]:
+        itens.append((linha(COR_RUA_CASA[modo] if modo == SO_GRAFO else "#9e9e9e", espessura=1), "Aresta rua → casa"))
+    if mostrar["esquina"]:
+        itens.append((ponto(COR_NO["esquina"]), "Esquina"))
+    if mostrar["centro"]:
+        itens.append((ponto(COR_NO["centro"]), "Centro de quarteirão"))
+    if mostrar["casas"]:
+        itens.append((ponto(COR_CASA), "Casa (clique para escolher)"))
+    if mostrar["ajuste"]:
+        itens.append((ponto(COR_IBGE), "Ponto original do IBGE"))
+    linhas = "".join(f'<div style="display:flex;align-items:center;gap:8px;margin:3px 0">'
+                     f'<span style="width:22px;display:inline-flex;justify-content:center">{simbolo}</span>{texto}</div>'
+                     for simbolo, texto in itens)
+    html = (f'<details open style="position:fixed;bottom:24px;left:10px;z-index:9999;background:rgba(255,255,255,.93);'
+            f'color:#1b1b1b;padding:6px 10px;border-radius:8px;box-shadow:0 1px 5px rgba(0,0,0,.35);'
+            f'font:12px/1.3 sans-serif;max-width:220px">'
+            f'<summary style="cursor:pointer;font-weight:600">Legenda</summary>{linhas}</details>')
+    m.get_root().html.add_child(folium.Element(html))
+
+
 def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_distancia, arestas,
                    etapa=lambda msg: None):
     """`etapa(msg)` é chamado a cada fase, para a interface mostrar o andamento."""
@@ -241,45 +312,40 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
         m.get_root().header.add_child(
             folium.Element("<style>.leaflet-container{background:#ffffff !important;}</style>"))
 
+    # Cada camada vai como UM GeoJSON (e não milhares de elementos soltos): o mapa fica pronto bem mais rápido.
     if mostrar["trechos"]:
         etapa(f"Traçando {len(trechos)} trechos de rua…")
-        grupo = folium.FeatureGroup("Trechos").add_to(m)
-        for t in trechos.itertuples():
-            a, b = nos.loc[t.u], nos.loc[t.v]
-            folium.PolyLine([[a.lat, a.lon], [b.lat, b.lon]], color=COR_RUA[modo], weight=3,
-                            tooltip=f"{t.u} — {t.v}: {t.comprimento:.1f} m").add_to(grupo)
+        a, b = nos.loc[trechos.u], nos.loc[trechos.v]
+        camada_linhas(m, "Trechos", zip(a.lon, a.lat, b.lon, b.lat),
+                      [f"{t.u} — {t.v}: {t.comprimento:.1f} m" for t in trechos.itertuples()],
+                      dict(color=COR_RUA[modo], weight=3))
     if mostrar["rua_casa"]:
         etapa(f"Traçando {len(rua_casa)} arestas rua → casa…")
-        grupo = folium.FeatureGroup("Arestas rua → casa").add_to(m)
-        for a in rua_casa.itertuples():
-            n, c = nos.loc[a.u], casas.loc[int(a.v[1:])]
-            folium.PolyLine([[n.lat, n.lon], [c.lat, c.lon]], color=COR_RUA_CASA[modo], weight=1, opacity=0.7,
-                            tooltip=f"{a.u} → {a.v} ({rotulo_casa(int(a.v[1:]), c)}): {a.comprimento:.1f} m"
-                            ).add_to(grupo)
+        n, c = nos.loc[rua_casa.u], casas.loc[rua_casa.v.str[1:].astype(int)]
+        camada_linhas(m, "Arestas rua → casa", zip(n.lon, n.lat, c.lon, c.lat),
+                      [f"{a.u} → {a.v} ({rotulo_casa(int(a.v[1:]), casas.loc[int(a.v[1:])])}): {a.comprimento:.1f} m"
+                       for a in rua_casa.itertuples()],
+                      dict(color=COR_RUA_CASA[modo], weight=1, opacity=0.7))
     for tipo, cor in COR_NO.items():
         if not mostrar[tipo]:
             continue
         etapa(f"Definindo os nós do tipo {tipo}…")
-        grupo = folium.FeatureGroup(f"{tipo.capitalize()}s").add_to(m)
-        for i, n in nos[nos.tipo == tipo].iterrows():
-            alt = "" if pd.isna(n.altitude) else f" | {n.altitude:.0f} m"
-            folium.CircleMarker([n.lat, n.lon], radius=4 if tipo == "esquina" else 3, color=cor,
-                                fill=True, fill_opacity=1, tooltip=f"{i}{alt}").add_to(grupo)
+        sel = nos[nos.tipo == tipo]
+        camada_pontos(m, f"{tipo.capitalize()}s", sel.lat, sel.lon,
+                      [f"{i}" + ("" if pd.isna(n.altitude) else f" | {n.altitude:.0f} m") for i, n in sel.iterrows()],
+                      cor, 4 if tipo == "esquina" else 3)
     if mostrar["casas"]:
         etapa(f"Posicionando {len(casas)} casas…")
-        grupo = folium.FeatureGroup("Casas").add_to(m)
-        for i, c in casas.iterrows():
-            folium.CircleMarker([c.lat, c.lon], radius=3, color="#ff8c00", fill=True, fill_opacity=1,
-                                tooltip=rotulo_casa(i, c)).add_to(grupo)
+        camada_pontos(m, "Casas", casas.lat, casas.lon, [rotulo_casa(i, c) for i, c in casas.iterrows()],
+                      COR_CASA, 3)
 
     if mostrar["ajuste"]:
         etapa("Desenhando o ajuste das casas…")
-        grupo = folium.FeatureGroup("Ajuste das casas").add_to(m)
-        for i, c in casas.iterrows():
-            folium.PolyLine([[c.lat_ibge, c.lon_ibge], [c.lat, c.lon]], color="white", weight=1,
-                            tooltip=f"casa {i}: {c.deslocamento:.0f} m do ponto do IBGE").add_to(grupo)
-            folium.CircleMarker([c.lat_ibge, c.lon_ibge], radius=2, color="#a000c8", fill=True,
-                                fill_opacity=1, tooltip=f"Ponto do IBGE da casa {i}").add_to(grupo)
+        camada_linhas(m, "Ajuste das casas", zip(casas.lon_ibge, casas.lat_ibge, casas.lon, casas.lat),
+                      [f"casa {i}: {c.deslocamento:.0f} m do ponto do IBGE" for i, c in casas.iterrows()],
+                      dict(color="white", weight=1))
+        camada_pontos(m, "Pontos do IBGE", casas.lat_ibge, casas.lon_ibge,
+                      [f"Ponto do IBGE da casa {i}" for i in casas.index], COR_IBGE, 2)
 
     def coord(v):
         return coordenada(v, nos, casas, loja)
@@ -294,6 +360,8 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
     marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green", "shopping-cart")
     if destino:
         marcador(m, coord(destino), "Destino", rotulo_curto(destino, casas), "red", "flag-checkered")
+
+    legenda(m, modo, mostrar, rota, rota_distancia)
 
     etapa("Ajustando o enquadramento…")
     if rota:
@@ -420,8 +488,9 @@ def ajuda():
 - *Endereço*: um campo só, no formato "RUA, número · Bairro". Clique nele e digite parte do nome da rua,
   o número ou o bairro para filtrar. A lista tem só os endereços que existem na base do IBGE (CNEFE 2022).
 - *ID do vértice*: digite o ID de qualquer vértice (h45 = casa 45, c104 = centro, e… = esquina).
-- *Clique no mapa*: clique sobre uma casa (ponto laranja). Abre uma janela mostrando o endereço da casa
-  clicada; confirme com **Usar como destino** ou cancele. Nada muda sem confirmar.
+- *Clique no mapa*: clique sobre uma casa (ponto laranja). Abre uma janela com a casa clicada e as vizinhas
+  mais próximas (até 3, com a distância de cada uma ao clique), porque com o mapa afastado as casas ficam
+  coladas. Escolha a certa e confirme com **Usar como destino**, ou cancele. Nada muda sem confirmar.
   Se o clique cair longe de qualquer casa (mais de 20 m), aparece um aviso: aproxime o mapa e tente de novo.
 
 A melhor rota é calculada na hora pelo **Dijkstra do grupo** e desenhada no mapa como uma **linha azul
@@ -449,6 +518,9 @@ outras camadas), aparece "Montando o mapa…" com um círculo girando; da primei
 Clicar numa casa não recarrega o mapa: só abre a confirmação. Voltar a uma combinação já vista é instantâneo.
 
 ### Legenda do grafo
+O canto inferior esquerdo do mapa tem uma legenda com o que está desenhado no momento (clique no título
+para recolher).
+
 | Elemento | O que é |
 |---|---|
 | Ponto vermelho | **Esquina**: cruzamento ou ponta de rua (OpenStreetMap) |
