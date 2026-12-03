@@ -108,6 +108,7 @@ O navegador abre em `http://localhost:8501`.
   - *Clique no mapa*: clicar numa casa abre uma janela com ela e as vizinhas mais próximas (até 3, a no máximo 20 m do clique). O usuário escolhe a casa certa e confirma; nada muda sem confirmar.
 - **Rota:** linha azul tracejada e animada, com setas no sentido loja → destino. Passar o mouse sobre um trecho mostra distância, inclinação, nível e peso. Ao lado ficam a distância, o custo e os metros em cada nível; abaixo, o passo a passo.
 - **Comparação:** opção para desenhar também a rota só por distância, em rosa.
+- **Rota colorida por nível:** opção para pintar cada trecho da rota com a cor do seu nível no sentido loja → destino (verde fácil, amarelo moderado, vermelho difícil; cinza nas arestas sem nível, da loja e da casa). O nível é o que o grafo já guarda em cada aresta.
 - **Fundo do mapa:** satélite com o grafo por cima, ou só o grafo em fundo branco.
 - **Camadas:** trechos, arestas rua → casa, esquinas, centros, casas e ajuste das casas. As mudanças são aplicadas juntas no botão **Aplicar camadas**.
 - **Legenda** dentro do mapa, só com o que está desenhado.

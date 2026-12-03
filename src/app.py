@@ -34,6 +34,9 @@ COR_IBGE = "#a000c8"  # ponto original do IBGE (camada "Ajuste das casas")
 COR_ROTA = "#1565c0"            # rota escolhida: azul, tracejada e animada no sentido da entrega
 COR_ROTA_PULSO = "#90caf9"
 COR_ROTA_DISTANCIA = "#e040fb"  # rota só por distância (comparação), linha fina contínua
+# "Colorir a rota por nível": cada trecho com a cor do seu nível, no sentido loja -> destino
+COR_NIVEL = {"fácil": "#2e9e3f", "moderado": "#fdd835", "difícil": "#e53935"}
+COR_SEM_NIVEL = "#9e9e9e"  # arestas loja -> rua e rua -> casa (multiplicador fixo 1,0)
 RAIO_CLIQUE = 20  # m: só casas a até essa distância do clique entram na confirmação
 CASAS_NA_CONFIRMACAO = 3  # a mais próxima e até 2 vizinhas, para corrigir um clique impreciso
 TILES_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -209,19 +212,26 @@ def resumo_rota(rota, arestas):
     return pd.DataFrame(linhas)
 
 
-def desenhar_rota(m, modo, rota, arestas, coord, por_nivel=True):
+def desenhar_rota(m, modo, rota, arestas, coord, por_nivel=True, colorir=False):
     """Rota escolhida: linha azul tracejada e animada no sentido origem -> destino, com setas.
+    Com `colorir`, cada trecho leva a cor do seu nível (o nível já vem do grafo, não é recalculado aqui).
     Rota só por distância (comparação): linha rosa fina contínua. Passe o mouse num trecho para ver os detalhes."""
     grupo = folium.FeatureGroup("Rota" if por_nivel else "Rota só por distância").add_to(m)
     pontos = [coord(v) for v in rota]
     if por_nivel:
         folium.PolyLine(pontos, color="white" if modo == SATELITE else "#0d1b2a", weight=11, opacity=0.6
                         ).add_to(grupo)  # contorno, para a rota se destacar do fundo
-        plugins.AntPath(pontos, color=COR_ROTA, pulse_color=COR_ROTA_PULSO, weight=7, opacity=1,
-                        dash_array=[14, 18], delay=900).add_to(grupo)
+        if colorir:
+            for u, v in zip(rota, rota[1:]):
+                folium.PolyLine([coord(u), coord(v)], color=cor_nivel(arestas.loc[(u, v)].nivel), weight=7,
+                                opacity=1).add_to(grupo)
+        else:
+            plugins.AntPath(pontos, color=COR_ROTA, pulse_color=COR_ROTA_PULSO, weight=7, opacity=1,
+                            dash_array=[14, 18], delay=900).add_to(grupo)
         linha = folium.PolyLine(pontos, opacity=0, weight=1).add_to(grupo)
+        cor_seta = "#1b1b1b" if colorir else COR_ROTA
         plugins.PolyLineTextPath(linha, "      ➤      ", repeat=True, offset=5,
-                                 attributes={"fill": COR_ROTA, "font-size": "16", "font-weight": "bold"}).add_to(grupo)
+                                 attributes={"fill": cor_seta, "font-size": "16", "font-weight": "bold"}).add_to(grupo)
     else:
         folium.PolyLine(pontos, color=COR_ROTA_DISTANCIA, weight=3, opacity=0.9).add_to(grupo)
     for u, v in zip(rota, rota[1:]):  # trechos invisíveis, só para a dica ao passar o mouse
@@ -232,6 +242,10 @@ def desenhar_rota(m, modo, rota, arestas, coord, por_nivel=True):
         folium.PolyLine([coord(u), coord(v)], color=COR_ROTA, weight=14, opacity=0,
                         tooltip=f"{titulo}{u} → {v}: {a.comprimento:.1f} m{inc} ({nivel}), peso {a.peso:.1f}"
                         ).add_to(grupo)
+
+
+def cor_nivel(nivel):
+    return COR_NIVEL.get(nivel, COR_SEM_NIVEL) if isinstance(nivel, str) else COR_SEM_NIVEL
 
 
 def marcador(m, ponto, papel, texto, cor, icone):
@@ -261,7 +275,8 @@ def camada_linhas(m, nome, segmentos, dicas, estilo):
                    tooltip=folium.GeoJsonTooltip(fields=["dica"], labels=False)).add_to(m)
 
 
-def legenda(m, modo, mostrar, rota, rota_distancia):
+def legenda(m, modo, mostrar, rota, rota_distancia, niveis_rota=None):
+    """`niveis_rota`: cores dos níveis presentes na rota, quando ela está colorida por nível (senão None)."""
     """Quadro no canto do mapa com o que está desenhado agora (só as camadas ligadas). Pode ser recolhido."""
     def ponto(cor):
         return f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{cor}"></span>'
@@ -275,7 +290,14 @@ def legenda(m, modo, mostrar, rota, rota_distancia):
 
     itens = [(marcador_legenda("#72b026"), "Loja (origem)")]
     if rota:
-        itens += [(marcador_legenda("#d63e2a"), "Destino"), (linha(COR_ROTA, tracejada=True, espessura=4), "Rota (loja → destino)")]
+        itens.append((marcador_legenda("#d63e2a"), "Destino"))
+        if niveis_rota is not None:  # só os níveis que aparecem nesta rota
+            itens += [(linha(COR_NIVEL[n], espessura=5), f"Rota: trecho {n}") for n in COR_NIVEL
+                      if COR_NIVEL[n] in niveis_rota]
+            if COR_SEM_NIVEL in niveis_rota:
+                itens.append((linha(COR_SEM_NIVEL, espessura=5), "Rota: saída da loja / chegada na casa"))
+        else:
+            itens.append((linha(COR_ROTA, tracejada=True, espessura=4), "Rota (loja → destino)"))
     if rota_distancia:
         itens.append((linha(COR_ROTA_DISTANCIA), "Rota só por distância"))
     if mostrar["trechos"]:
@@ -301,7 +323,7 @@ def legenda(m, modo, mostrar, rota, rota_distancia):
 
 
 def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_distancia, arestas,
-                   etapa=lambda msg: None):
+                   colorir=False, etapa=lambda msg: None):
     """`etapa(msg)` é chamado a cada fase, para a interface mostrar o andamento."""
     etapa("Preparando o fundo do mapa…")
     m = folium.Map(location=[(LAT_MIN + LAT_MAX) / 2, (LON_MIN + LON_MAX) / 2], zoom_start=17,
@@ -354,14 +376,15 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
         desenhar_rota(m, modo, rota_distancia, arestas, coord, por_nivel=False)
     if rota:
         etapa("Tracejando a rota…")
-        desenhar_rota(m, modo, rota, arestas, coord)
+        desenhar_rota(m, modo, rota, arestas, coord, colorir=colorir)
 
     etapa("Marcando a origem e o destino…")
     marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green", "shopping-cart")
     if destino:
         marcador(m, coord(destino), "Destino", rotulo_curto(destino, casas), "red", "flag-checkered")
 
-    legenda(m, modo, mostrar, rota, rota_distancia)
+    niveis_rota = {cor_nivel(arestas.loc[(u, v)].nivel) for u, v in zip(rota, rota[1:])} if colorir else None
+    legenda(m, modo, mostrar, rota, rota_distancia, niveis_rota)
 
     etapa("Ajustando o enquadramento…")
     if rota:
@@ -447,15 +470,15 @@ def desenhar_mapa(conteudo, montar, chave, altura=650, objetos_retornados=("last
 
 @st.fragment
 def area_do_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_dist, arestas,
-                 comparar):
+                 comparar, colorir):
     """Só este trecho é reexecutado quando se clica no mapa: a barra lateral e o painel não piscam.
     O clique abre a confirmação; o mapa só muda depois de confirmar."""
-    chave_mapa = f"mapa-{modo}-{sorted(mostrar.items())}-{origem}-{destino}-{comparar}"
+    chave_mapa = f"mapa-{modo}-{sorted(mostrar.items())}-{origem}-{destino}-{comparar}-{colorir}"
     tratar_clique(st.session_state.get(chave_mapa), chave_mapa, casas)
     conteudo = (versao_dados(), modo, tuple(sorted(mostrar.items())), origem, destino, tuple(rota),
-                tuple(rota_dist or ()))
+                tuple(rota_dist or ()), colorir)
     desenhar_mapa(conteudo, lambda: construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem,
-                                                    destino, rota, rota_dist, arestas), chave_mapa)
+                                                    destino, rota, rota_dist, arestas, colorir), chave_mapa)
 
 
 def painel_rota(rota, custo, rota_dist, arestas):
@@ -501,6 +524,10 @@ Ao lado do mapa aparecem a distância, o custo e os metros em cada nível; abaix
 **Comparar com a rota só por distância** (barra lateral) desenha, numa linha rosa fina, a rota que ignora
 os níveis (multiplicador 1,0 em tudo), para ver quando a dificuldade muda o caminho.
 
+**Colorir a rota por nível** (barra lateral) pinta cada trecho da rota com a cor do seu nível, no sentido em que
+o entregador passa: verde = fácil, amarelo = moderado, vermelho = difícil. A saída da loja e a chegada na casa
+ficam em cinza, porque essas arestas não têm nível (multiplicador fixo 1,0). O nível vem do próprio grafo.
+
 **2. Escolha o fundo do mapa.**
 - *Satélite + grafo*: imagem de satélite com o grafo desenhado por cima (ruas em amarelo).
 - *Só o grafo (fundo branco)*: apenas o grafo, sem imagem (ruas em azul), bom para ver a estrutura.
@@ -533,6 +560,7 @@ para recolher).
 | Marcador verde com carrinho | **Origem**: a loja |
 | Marcador vermelho com bandeira | **Destino** |
 | Rosa fino | Rota só por distância (comparação) |
+| Verde / amarelo / vermelho / cinza | Trechos da rota por nível, com "Colorir a rota por nível" ligado |
 
 ### Níveis de dificuldade (na dica de cada trecho e no painel ao lado do mapa)
 | Nível | Critério | Peso |
@@ -581,6 +609,10 @@ def main():
 
         st.header("Visualização")
         comparar = st.checkbox("Comparar com a rota só por distância", False)
+        colorir = st.checkbox("Colorir a rota por nível", False,
+                              help="Cada trecho da rota com a cor do seu nível no sentido loja → destino: "
+                                   "verde = fácil, amarelo = moderado, vermelho = difícil, cinza = sem nível "
+                                   "(saída da loja e chegada na casa).")
         modo = st.radio("Fundo do mapa", [SATELITE, SO_GRAFO])
         # Camadas num formulário: marque/desmarque à vontade e o mapa só é refeito uma vez, ao aplicar.
         with st.form("camadas"):
@@ -621,7 +653,7 @@ def main():
 
         with col_mapa:
             area_do_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_dist,
-                         arestas, comparar)
+                         arestas, comparar, colorir)
             if rota:
                 with st.expander("Passo a passo da rota"):
                     st.caption(f"{len(rota)} vértices: {' → '.join(rota)}")
