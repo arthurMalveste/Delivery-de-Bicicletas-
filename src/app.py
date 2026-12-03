@@ -11,7 +11,9 @@ import threading
 from collections import OrderedDict
 
 import folium
+from branca.element import MacroElement
 from folium import plugins
+from jinja2 import Template
 import pandas as pd
 import streamlit as st
 import streamlit_folium
@@ -248,11 +250,60 @@ def cor_nivel(nivel):
     return COR_NIVEL.get(nivel, COR_SEM_NIVEL) if isinstance(nivel, str) else COR_SEM_NIVEL
 
 
-def marcador(m, ponto, papel, texto, cor, icone):
-    """Marcador com ícone e rótulo sempre visível ("Origem" / "Destino")."""
+def marcador(m, ponto, papel, texto, cor, icone, lado="top"):
+    """Marcador com ícone e rótulo sempre visível ("Origem" / "Destino"), acima ("top") ou abaixo ("bottom")."""
     folium.Marker(ponto, icon=folium.Icon(color=cor, icon=icone, prefix="fa"),
-                  tooltip=folium.Tooltip(f"<b>{papel}</b><br>{texto}", permanent=True, direction="top",
-                                         offset=(0, -30))).add_to(m)
+                  tooltip=folium.Tooltip(f"<b>{papel}</b><br>{texto}", permanent=True, direction=lado,
+                                         offset=(0, -30) if lado == "top" else (0, 2), class_name="rotulo-fixo")
+                  ).add_to(m)
+
+
+class BotaoVerPercurso(MacroElement):
+    """Botão "Ver percurso" no canto do mapa: esconde os rótulos de origem e destino, deixa os marcadores
+    transparentes e recolhe a legenda, para ver rotas curtas (pontos perto um do outro). Clicar de novo desfaz.
+    É só visual, no navegador: não recalcula nada e não conta como clique no mapa."""
+    _template = Template("""
+{% macro header(this, kwargs) %}
+<style>
+.so-percurso .rotulo-fixo { display: none !important; }
+.so-percurso .awesome-marker, .so-percurso .awesome-marker-shadow { opacity: .3; }
+</style>
+{% endmacro %}
+{% macro script(this, kwargs) %}
+(function () {
+  function montar() {
+    var mapa = document.querySelector(".leaflet-container");
+    var canto = mapa && mapa.querySelector(".leaflet-top.leaflet-right");
+    if (!canto) { return setTimeout(montar, 100); }
+    if (canto.querySelector(".ver-percurso")) { return; }
+    var caixa = L.DomUtil.create("div", "leaflet-bar leaflet-control ver-percurso", canto);
+    var botao = L.DomUtil.create("a", "", caixa);
+    botao.href = "#";
+    botao.style.cssText = "width:auto;padding:0 10px;font:600 13px sans-serif;white-space:nowrap";
+    botao.title = "Esconde os rótulos, deixa os marcadores transparentes e recolhe a legenda";
+    botao.textContent = "Ver percurso";
+    L.DomEvent.disableClickPropagation(caixa);
+    L.DomEvent.on(botao, "click", function (e) {
+      L.DomEvent.preventDefault(e);
+      var ligado = mapa.classList.toggle("so-percurso");
+      botao.textContent = ligado ? "Mostrar rótulos" : "Ver percurso";
+      var legenda = document.querySelector("details.legenda-mapa");
+      if (legenda) { legenda.open = !ligado; }
+    });
+  }
+  montar();
+})();
+{% endmacro %}
+""")
+
+
+def lado_do_rotulo(ponto, rota_pontos):
+    """Põe o rótulo do lado oposto ao da rota: se a rota fica ao sul do marcador, o rótulo vai em cima, e
+    vice-versa. Assim, com origem e destino perto um do outro, os rótulos não cobrem o percurso."""
+    if not rota_pontos:
+        return "top"
+    centro = sum(p[0] for p in rota_pontos) / len(rota_pontos)
+    return "bottom" if ponto[0] < centro else "top"
 
 
 def camada_pontos(m, nome, lats, lons, dicas, cor, raio):
@@ -315,7 +366,7 @@ def legenda(m, modo, mostrar, rota, rota_distancia, niveis_rota=None):
     linhas = "".join(f'<div style="display:flex;align-items:center;gap:8px;margin:3px 0">'
                      f'<span style="width:22px;display:inline-flex;justify-content:center">{simbolo}</span>{texto}</div>'
                      for simbolo, texto in itens)
-    html = (f'<details open style="position:fixed;bottom:24px;left:10px;z-index:9999;background:rgba(255,255,255,.93);'
+    html = (f'<details open class="legenda-mapa" style="position:fixed;bottom:24px;left:10px;z-index:9999;background:rgba(255,255,255,.93);'
             f'color:#1b1b1b;padding:6px 10px;border-radius:8px;box-shadow:0 1px 5px rgba(0,0,0,.35);'
             f'font:12px/1.3 sans-serif;max-width:220px">'
             f'<summary style="cursor:pointer;font-weight:600">Legenda</summary>{linhas}</details>')
@@ -379,18 +430,24 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
         desenhar_rota(m, modo, rota, arestas, coord, colorir=colorir)
 
     etapa("Marcando a origem e o destino…")
-    marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green", "shopping-cart")
+    pontos_rota = [coord(v) for v in rota]
+    marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green", "shopping-cart",
+             lado_do_rotulo(coord(origem), pontos_rota))
     if destino:
-        marcador(m, coord(destino), "Destino", rotulo_curto(destino, casas), "red", "flag-checkered")
+        marcador(m, coord(destino), "Destino", rotulo_curto(destino, casas), "red", "flag-checkered",
+                 lado_do_rotulo(coord(destino), pontos_rota))
 
     niveis_rota = {cor_nivel(arestas.loc[(u, v)].nivel) for u, v in zip(rota, rota[1:])} if colorir else None
     legenda(m, modo, mostrar, rota, rota_distancia, niveis_rota)
+    BotaoVerPercurso().add_to(m)
 
     etapa("Ajustando o enquadramento…")
     if rota:
         pontos = [coord(v) for v in rota + (rota_distancia or [])]
         lats, lons = [p[0] for p in pontos], [p[1] for p in pontos]
-        m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(80, 80))  # margem para os rótulos de origem e destino
+        # margem em cima para marcador + rótulo e embaixo para um rótulo
+        m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding_top_left=(60, 120),
+                     padding_bottom_right=(60, 80))
     else:
         m.fit_bounds([[LAT_MIN, LON_MIN], [LAT_MAX, LON_MAX]])
     return m
@@ -539,6 +596,9 @@ quiser e clique em **Aplicar camadas**: o mapa é refeito uma vez só, com todas
 **4. Explore o mapa.** Arraste para mover, use a roda do mouse ou os botões +/− para dar zoom e
 passe o mouse sobre um ponto para ver detalhes (ID e altitude do vértice, comprimento do trecho,
 endereço da casa, nível e peso de cada trecho da rota). O marcador verde é a loja e o vermelho é o destino.
+Os rótulos de origem e destino ficam do lado oposto ao da rota. Se a loja e o destino estiverem muito perto e os
+rótulos ou marcadores cobrirem o percurso, clique em **Ver percurso** (canto superior direito do mapa): os rótulos
+somem, os marcadores ficam transparentes e a legenda é recolhida. **Mostrar rótulos** desfaz.
 
 **5. Acompanhe o carregamento.** Quando o mapa precisa ser refeito (novo destino, outro fundo ou
 outras camadas), aparece "Montando o mapa…" com um círculo girando; da primeira vez leva alguns segundos.

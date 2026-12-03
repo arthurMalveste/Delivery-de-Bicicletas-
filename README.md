@@ -112,6 +112,7 @@ O navegador abre em `http://localhost:8501`.
 - **Fundo do mapa:** satélite com o grafo por cima, ou só o grafo em fundo branco.
 - **Camadas:** trechos, arestas rua → casa, esquinas, centros, casas e ajuste das casas. As mudanças são aplicadas juntas no botão **Aplicar camadas**.
 - **Legenda** dentro do mapa, só com o que está desenhado.
+- **Rotas curtas:** os rótulos de origem e destino ficam do lado oposto ao da rota, e o botão **Ver percurso** no mapa esconde os rótulos, deixa os marcadores transparentes e recolhe a legenda.
 - **Aba Ajuda** com o passo a passo de uso, a legenda e a tabela de níveis.
 
 **Desempenho:** cada camada é desenhada como um único GeoJSON em vez de um marcador por ponto, o que diminui o tamanho do mapa e o tempo para montá-lo. O mapa já montado fica em cache, então clicar numa casa ou voltar a uma combinação já vista não remonta o mapa. O modo canvas do Leaflet não é usado porque a animação da rota e as setas precisam de SVG.
