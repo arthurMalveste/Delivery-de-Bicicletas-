@@ -311,7 +311,6 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, d
 # (fundo, camadas, origem, destino, rotas) e guardada; o clique reaproveita o resultado e o navegador,
 # recebendo exatamente os mesmos dados, não redesenha o mapa.
 MAPAS_EM_CACHE = 12
-_trava_conversao = threading.Lock()
 
 
 @st.cache_resource
@@ -319,16 +318,39 @@ def _mapas_convertidos():
     return OrderedDict()
 
 
+def _envio_do_st_folium():
+    """Função que o st_folium usa para mandar o mapa ao navegador, trocada UMA vez (por processo) por uma versão
+    que, só na thread que está convertendo, guarda os argumentos em vez de enviá-los. Nas outras threads e fora
+    da conversão ela envia normalmente. Assim duas execuções ao mesmo tempo (cliques rápidos) não se atrapalham."""
+    atual = streamlit_folium._component_func
+    if getattr(atual, "_captura_do_app", False):
+        return atual
+    local = threading.local()
+
+    def enviar(**argumentos):
+        destino_captura = getattr(local, "captura", None)
+        if destino_captura is not None:
+            destino_captura.update(argumentos)
+            return None
+        return atual(**argumentos)
+
+    enviar._captura_do_app = True
+    enviar.local = local
+    streamlit_folium._component_func = enviar
+    return enviar
+
+
 def converter_mapa(mapa, altura, objetos_retornados):
     """Roda o próprio st_folium, mas captura os argumentos que ele mandaria ao navegador em vez de enviá-los."""
+    enviar = _envio_do_st_folium()
     capturado = {}
-    with _trava_conversao:
-        original = streamlit_folium._component_func
-        streamlit_folium._component_func = lambda **argumentos: capturado.update(argumentos)
-        try:
-            st_folium(mapa, height=altura, use_container_width=True, returned_objects=objetos_retornados)
-        finally:
-            streamlit_folium._component_func = original
+    enviar.local.captura = capturado
+    try:
+        st_folium(mapa, height=altura, use_container_width=True, returned_objects=objetos_retornados)
+    finally:
+        enviar.local.captura = None
+    if "script" not in capturado:
+        raise RuntimeError("o st_folium não gerou o mapa (versão diferente da 0.27.4?)")
     for argumento in ("key", "on_change"):  # dependem da chave de quem desenha; refeitos em desenhar_mapa
         capturado.pop(argumento, None)
     return capturado
@@ -352,7 +374,7 @@ def desenhar_mapa(conteudo, montar, chave, altura=650, objetos_retornados=("last
     def ao_mudar():  # o mesmo que o st_folium faz: o retorno fica em st.session_state[chave]
         st.session_state[chave] = st.session_state.get(chave_componente, {})
 
-    return streamlit_folium._component_func(**argumentos, key=chave_componente, on_change=ao_mudar)
+    return _envio_do_st_folium()(**argumentos, key=chave_componente, on_change=ao_mudar)
 
 
 @st.fragment
@@ -415,7 +437,8 @@ os níveis (multiplicador 1,0 em tudo), para ver quando a dificuldade muda o cam
 - *Só o grafo (fundo branco)*: apenas o grafo, sem imagem (ruas em azul), bom para ver a estrutura.
 
 **3. Ligue ou desligue camadas**: trechos, arestas rua → casa, esquinas, centros, casas e o ajuste das casas
-(traço branco do ponto original do IBGE, em roxo, até o ponto usado no grafo).
+(traço branco do ponto original do IBGE, em roxo, até o ponto usado no grafo). Marque e desmarque quantas
+quiser e clique em **Aplicar camadas**: o mapa é refeito uma vez só, com todas as mudanças juntas.
 
 **4. Explore o mapa.** Arraste para mover, use a roda do mouse ou os botões +/− para dar zoom e
 passe o mouse sobre um ponto para ver detalhes (ID e altitude do vértice, comprimento do trecho,
@@ -487,15 +510,19 @@ def main():
         st.header("Visualização")
         comparar = st.checkbox("Comparar com a rota só por distância", False)
         modo = st.radio("Fundo do mapa", [SATELITE, SO_GRAFO])
-        st.caption("Camadas")
-        mostrar = {
-            "trechos": st.checkbox("Trechos (ruas)", True),
-            "rua_casa": st.checkbox("Arestas rua → casa", False),
-            "esquina": st.checkbox("Esquinas", True),
-            "centro": st.checkbox("Centros", True),
-            "casas": st.checkbox("Casas", True),
-            "ajuste": st.checkbox("Ajuste das casas (IBGE → lote)", False),
-        }
+        # Camadas num formulário: marque/desmarque à vontade e o mapa só é refeito uma vez, ao aplicar.
+        with st.form("camadas"):
+            st.markdown("**Camadas**")
+            mostrar = {
+                "trechos": st.checkbox("Trechos (ruas)", True),
+                "rua_casa": st.checkbox("Arestas rua → casa", False),
+                "esquina": st.checkbox("Esquinas", True),
+                "centro": st.checkbox("Centros", True),
+                "casas": st.checkbox("Casas", True),
+                "ajuste": st.checkbox("Ajuste das casas (IBGE → lote)", False),
+            }
+            st.form_submit_button("Aplicar camadas", icon=":material/check:", type="primary", width="stretch")
+            st.caption("As mudanças só aparecem no mapa depois de clicar em **Aplicar camadas**.")
 
     origem = LOJA_ID  # toda rota sai da loja (escopo do projeto)
     rota, custo, rota_dist = [], INF, None
