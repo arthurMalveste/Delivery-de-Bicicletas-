@@ -6,6 +6,8 @@ Rodar a partir da raiz do projeto:
 Reaproveita os dados gerados pelo grupo em data/ e as constantes de config.py. A rota é calculada
 pelo Dijkstra do grupo (dijkstra.py) sobre o grafo com pesos de grafo.py.
 """
+import math
+
 import folium
 import pandas as pd
 import streamlit as st
@@ -26,6 +28,7 @@ COR_RUA_CASA = {SATELITE: "#ffffff", SO_GRAFO: "#999999"}  # arestas rua -> casa
 COR_NIVEL = {"fácil": "#00c853", "moderado": "#ff6d00", "difícil": "#d50000"}
 COR_SEM_NIVEL = {SATELITE: "#ffffff", SO_GRAFO: "#555555"}  # trechos loja -> rua e rua -> casa da rota
 COR_ROTA_DISTANCIA = "#e040fb"  # rota só por distância (comparação), tracejada
+RAIO_CLIQUE = 25  # m: o clique escolhe o vértice mais próximo, se estiver a até essa distância
 TILES_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 
 
@@ -75,31 +78,34 @@ def rotulo_numero(numero):
     return "s/n" if numero == 0 else str(int(numero))
 
 
-def seletor_endereco(chave, casas, indice_padrao=0):
-    """Duas caixas (rua e número); devolve o id_casa escolhido."""
-    ruas = sorted(casas.apply(nome_rua, axis=1).unique())
-    rua = st.selectbox("Rua", ruas, index=indice_padrao if indice_padrao < len(ruas) else 0, key=f"{chave}-rua")
-    da_rua = casas[casas.apply(nome_rua, axis=1) == rua].sort_values("numero", key=lambda n: n.where(n > 0, 10**9))  # s/n por último
-    repetido = da_rua.numero.duplicated(keep=False)  # s/n em vários trechos, ou mesmo número em dois bairros
+def opcoes_endereco(casas):
+    """id_casa -> "RUA, número · Bairro", ordenado por rua e número (s/n no fim da rua)."""
+    ordem = casas.assign(_rua=casas.apply(nome_rua, axis=1), _num=casas.numero.where(casas.numero > 0, 10**9))
+    ordem = ordem.sort_values(["_rua", "_num", "bairro"])
+    rotulos = {i: f"{c._rua}, {rotulo_numero(c.numero)} · {c.bairro.title()}" for i, c in ordem.iterrows()}
+    repetidos = pd.Series(rotulos).duplicated(keep=False)  # vários s/n na mesma rua e bairro
+    return {i: f"{r} (casa {i})" if repetidos[i] else r for i, r in rotulos.items()}
 
-    def rotulo(id_casa):
-        c = da_rua.loc[id_casa]
-        texto = rotulo_numero(c.numero)
-        return f"{texto} · {c.bairro.title()} (casa {id_casa})" if repetido[id_casa] else texto
 
-    id_casa = st.selectbox("Número", list(da_rua.index), key=f"{chave}-num-{rua}", format_func=rotulo)
-    if da_rua.loc[id_casa].numero == 0:
+def seletor_endereco(casas):
+    """Um campo só, com busca: digite parte da rua, do número ou do bairro. Devolve o id_casa."""
+    rotulos = opcoes_endereco(casas)
+    id_casa = st.selectbox("Endereço", list(rotulos), key="destino-casa", format_func=rotulos.get,
+                           help="Digite para filtrar: parte do nome da rua, o número ou o bairro.")
+    if casas.loc[id_casa].numero == 0:
         st.caption("**s/n** = sem número: o IBGE registrou endereços sem numeração nesse trecho da rua; "
                    "os de um mesmo lado de quarteirão ficam representados por um único ponto no mapa.")
     return int(id_casa)
 
 
 def seletor_destino(casas, vertices):
-    """Destino por endereço (rua e número) ou pelo ID do vértice; devolve o id do vértice ou None."""
-    forma = st.radio("Buscar por", ["Endereço", "ID do vértice"], horizontal=True)
+    """Destino por endereço ou pelo ID do vértice; devolve o id do vértice ou None.
+    O clique no mapa preenche estes mesmos campos (ver aplicar_clique)."""
+    forma = st.radio("Buscar por", ["Endereço", "ID do vértice"], horizontal=True, key="destino-forma")
+    st.caption("Ou **clique no mapa** sobre a casa (ou nó) de destino.")
     if forma == "Endereço":
-        return f"h{seletor_endereco('destino', casas)}"
-    v = st.text_input("ID do vértice", placeholder="ex.: h45, c104, e2479554862").strip()
+        return f"h{seletor_endereco(casas)}"
+    v = st.text_input("ID do vértice", placeholder="ex.: h45, c104, e2479554862", key="destino-id").strip()
     st.caption("Casas começam com **h** (h45 = casa 45), centros com **c** e esquinas com **e**. "
                "Passe o mouse sobre um ponto do mapa para ver o ID.")
     if not v:
@@ -112,6 +118,43 @@ def seletor_destino(casas, vertices):
         return None
     st.caption(f"Destino: {rotulo_vertice(v, casas)}")
     return v
+
+
+def vertice_mais_proximo(lat, lon, nos, casas):
+    """(id, distância em m) do vértice (casa ou nó de rua) mais perto do ponto clicado."""
+    pontos = pd.concat([casas[["lat", "lon"]].set_axis([f"h{i}" for i in casas.index]), nos[["lat", "lon"]]])
+    dy = (pontos.lat - lat) * 110_540
+    dx = (pontos.lon - lon) * 111_320 * math.cos(math.radians(lat))
+    dist = (dx ** 2 + dy ** 2) ** 0.5
+    return dist.idxmin(), float(dist.min())
+
+
+def tratar_clique(clique, nos, casas, destino_atual):
+    """Clique no mapa -> agenda o novo destino para a próxima execução (os campos já foram desenhados)."""
+    if not clique or clique == st.session_state.get("_ultimo_clique"):
+        return
+    st.session_state["_ultimo_clique"] = clique
+    v, dist = vertice_mais_proximo(clique["lat"], clique["lng"], nos, casas)
+    if dist > RAIO_CLIQUE:
+        st.toast(f"Nenhum vértice a menos de {RAIO_CLIQUE} m do clique. Clique sobre uma casa ou um nó.")
+        return
+    if v != destino_atual:
+        st.session_state["_destino_clicado"] = v
+        st.rerun()
+
+
+def aplicar_clique(casas):
+    """Antes de desenhar os campos: põe o vértice clicado no campo certo (endereço ou ID)."""
+    v = st.session_state.pop("_destino_clicado", None)
+    if v is None:
+        return
+    if v.startswith("h"):
+        st.session_state["destino-forma"] = "Endereço"
+        st.session_state["destino-casa"] = int(v[1:])
+    else:
+        st.session_state["destino-forma"] = "ID do vértice"
+        st.session_state["destino-id"] = v
+    st.toast(f"Destino pelo clique: {rotulo_vertice(v, casas)}")
 
 
 def resumo_rota(rota, arestas):
@@ -249,9 +292,12 @@ def ajuda():
 ### Como usar a interface
 
 **1. Escolha o destino** (barra lateral). A origem é sempre a loja (Luminarie Residence).
-- *Endereço*: primeiro a **rua**, depois o **número**. A lista mostra só os números que existem na base
-  do IBGE (CNEFE 2022) para aquela rua, então não é possível escolher um endereço inexistente.
+- *Endereço*: um campo só, no formato "RUA, número · Bairro". Clique nele e digite parte do nome da rua,
+  o número ou o bairro para filtrar. A lista tem só os endereços que existem na base do IBGE (CNEFE 2022),
+  então não é possível escolher um endereço inexistente.
 - *ID do vértice*: digite o ID de qualquer vértice (h45 = casa 45, c104 = centro, e… = esquina).
+- *Clique no mapa*: clique sobre a casa (ponto laranja) ou o nó de rua de destino. O vértice mais próximo
+  do clique (até 25 m) vira o destino e o campo correspondente na barra lateral é preenchido sozinho.
 
 A melhor rota é calculada na hora pelo **Dijkstra do grupo** e desenhada no mapa, com cada trecho na cor
 do seu nível de dificuldade. Ao lado do mapa aparecem a distância, o custo e os metros em cada nível.
@@ -322,6 +368,7 @@ def main():
     with st.sidebar:
         st.header("Destino")
         st.caption(f"Origem fixa: loja **{LOJA_NOME}** ({LOJA_RUA.title()}, {LOJA_NUMERO}).")
+        aplicar_clique(casas)
         destino = seletor_destino(casas, grafos[True])
 
         st.header("Visualização")
@@ -364,8 +411,9 @@ def main():
                 mapa = construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, destino, rota,
                                       rota_dist, arestas)
             with st.spinner("Desenhando o mapa na tela…"):
-                st_folium(mapa, use_container_width=True, height=650, returned_objects=[],
-                          key=f"mapa-{modo}-{sorted(mostrar.items())}-{destino}-{comparar}")
+                saida = st_folium(mapa, use_container_width=True, height=650, returned_objects=["last_clicked"],
+                                  key=f"mapa-{modo}-{sorted(mostrar.items())}-{destino}-{comparar}")
+            tratar_clique((saida or {}).get("last_clicked"), nos, casas, destino)
             if rota:
                 with st.expander("Passo a passo da rota"):
                     st.caption(f"{len(rota)} vértices: {' → '.join(rota)}")
