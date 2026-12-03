@@ -9,6 +9,7 @@ pelo Dijkstra do grupo (dijkstra.py) sobre o grafo com pesos de grafo.py.
 import math
 
 import folium
+from folium import plugins
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
@@ -25,10 +26,10 @@ SO_GRAFO = "Só o grafo (fundo branco)"
 COR_RUA = {SATELITE: "#ffd400", SO_GRAFO: "#1f4e79"}
 COR_NO = {"esquina": "red", "centro": "cyan"}
 COR_RUA_CASA = {SATELITE: "#ffffff", SO_GRAFO: "#999999"}  # arestas rua -> casa, discretas
-COR_NIVEL = {"fácil": "#00c853", "moderado": "#ff6d00", "difícil": "#d50000"}
-COR_SEM_NIVEL = {SATELITE: "#ffffff", SO_GRAFO: "#555555"}  # trechos loja -> rua e rua -> casa da rota
-COR_ROTA_DISTANCIA = "#e040fb"  # rota só por distância (comparação), tracejada
-RAIO_CLIQUE = 25  # m: o clique escolhe o vértice mais próximo, se estiver a até essa distância
+COR_ROTA = "#1565c0"            # rota escolhida: azul, tracejada e animada no sentido da entrega
+COR_ROTA_PULSO = "#90caf9"
+COR_ROTA_DISTANCIA = "#e040fb"  # rota só por distância (comparação), linha fina contínua
+RAIO_CLIQUE = 20  # m: o clique escolhe a casa mais próxima, se estiver a até essa distância
 TILES_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 
 
@@ -65,6 +66,16 @@ def rotulo_vertice(v, casas):
     return f"vértice {v}"
 
 
+def rotulo_curto(v, casas):
+    """Rótulo fixo no mapa: só "rua, número" (o endereço completo fica na barra lateral e na dica)."""
+    if v == LOJA_ID:
+        return f"Loja {LOJA_NOME}"
+    if v.startswith("h"):
+        c = casas.loc[int(v[1:])]
+        return f"{nome_rua(c).title()}, {rotulo_numero(c.numero)}"
+    return f"vértice {v}"
+
+
 def rotulo_casa(id_casa, casa):
     numero = "s/n" if casa.numero == 0 else int(casa.numero)
     return f"{casa.rua}, {numero} · {casa.bairro.title()} (casa {id_casa})"
@@ -87,31 +98,37 @@ def opcoes_endereco(casas):
     return {i: f"{r} (casa {i})" if repetidos[i] else r for i, r in rotulos.items()}
 
 
-def seletor_endereco(casas):
-    """Um campo só, com busca: digite parte da rua, do número ou do bairro. Devolve o id_casa."""
-    rotulos = opcoes_endereco(casas)
-    id_casa = st.selectbox("Endereço", list(rotulos), key="destino-casa", format_func=rotulos.get,
-                           help="Digite para filtrar: parte do nome da rua, o número ou o bairro.")
-    if casas.loc[id_casa].numero == 0:
+def legenda_sn(v, casas):
+    if v.startswith("h") and casas.loc[int(v[1:])].numero == 0:
         st.caption("**s/n** = sem número: o IBGE registrou endereços sem numeração nesse trecho da rua; "
                    "os de um mesmo lado de quarteirão ficam representados por um único ponto no mapa.")
-    return int(id_casa)
+
+
+def seletor_origem(casas):
+    """A loja (padrão) ou qualquer endereço, num campo só com busca. Devolve o id do vértice."""
+    rotulos = {LOJA_ID: f"Loja {LOJA_NOME} ({LOJA_RUA.title()}, {LOJA_NUMERO}) · padrão"} | {f"h{i}": r for i, r in opcoes_endereco(casas).items()}
+    v = st.selectbox("Endereço de origem", list(rotulos), key="origem", format_func=rotulos.get,
+                     help="Digite para filtrar: parte do nome da rua, o número ou o bairro.")
+    legenda_sn(v, casas)
+    return v
 
 
 def seletor_destino(casas, vertices):
-    """Destino por endereço ou pelo ID do vértice; devolve o id do vértice ou None.
-    O clique no mapa preenche estes mesmos campos (ver aplicar_clique)."""
+    """Destino por endereço ou pelo ID do vértice; devolve o id do vértice ou None."""
     forma = st.radio("Buscar por", ["Endereço", "ID do vértice"], horizontal=True, key="destino-forma")
-    st.caption("Ou **clique no mapa** sobre a casa (ou nó) de destino.")
     if forma == "Endereço":
-        return f"h{seletor_endereco(casas)}"
+        rotulos = {f"h{i}": r for i, r in opcoes_endereco(casas).items()}
+        v = st.selectbox("Endereço de destino", list(rotulos), key="destino-casa", format_func=rotulos.get,
+                         help="Digite para filtrar: parte do nome da rua, o número ou o bairro.")
+        legenda_sn(v, casas)
+        return v
     v = st.text_input("ID do vértice", placeholder="ex.: h45, c104, e2479554862", key="destino-id").strip()
     st.caption("Casas começam com **h** (h45 = casa 45), centros com **c** e esquinas com **e**. "
                "Passe o mouse sobre um ponto do mapa para ver o ID.")
     if not v:
         return None
     if v == LOJA_ID:
-        st.warning("A loja é a origem; escolha outro destino.")
+        st.warning("A loja não pode ser destino; escolha outro vértice.")
         return None
     if v not in vertices:
         st.error(f"Não existe vértice com ID {v!r}.")
@@ -120,41 +137,66 @@ def seletor_destino(casas, vertices):
     return v
 
 
-def vertice_mais_proximo(lat, lon, nos, casas):
-    """(id, distância em m) do vértice (casa ou nó de rua) mais perto do ponto clicado."""
-    pontos = pd.concat([casas[["lat", "lon"]].set_axis([f"h{i}" for i in casas.index]), nos[["lat", "lon"]]])
-    dy = (pontos.lat - lat) * 110_540
-    dx = (pontos.lon - lon) * 111_320 * math.cos(math.radians(lat))
+def casa_mais_proxima(lat, lon, casas):
+    """(vértice "h<id_casa>", distância em m) da casa mais perto do ponto clicado."""
+    dy = (casas.lat - lat) * 110_540
+    dx = (casas.lon - lon) * 111_320 * math.cos(math.radians(lat))
     dist = (dx ** 2 + dy ** 2) ** 0.5
-    return dist.idxmin(), float(dist.min())
+    return f"h{dist.idxmin()}", float(dist.min())
 
 
-def tratar_clique(clique, nos, casas, destino_atual):
-    """Clique no mapa -> agenda o novo destino para a próxima execução (os campos já foram desenhados)."""
+def tratar_clique(clique, casas):
+    """Clique no mapa -> casa mais próxima -> janela de confirmação (nada muda sem confirmar)."""
     if not clique or clique == st.session_state.get("_ultimo_clique"):
         return
     st.session_state["_ultimo_clique"] = clique
-    v, dist = vertice_mais_proximo(clique["lat"], clique["lng"], nos, casas)
+    v, dist = casa_mais_proxima(clique["lat"], clique["lng"], casas)
     if dist > RAIO_CLIQUE:
-        st.toast(f"Nenhum vértice a menos de {RAIO_CLIQUE} m do clique. Clique sobre uma casa ou um nó.")
+        st.toast("Nenhuma casa nesse ponto. Clique sobre uma casa (ponto laranja); se precisar, aproxime o mapa.")
         return
-    if v != destino_atual:
-        st.session_state["_destino_clicado"] = v
+    confirmar_casa(v, casas)
+
+
+@st.dialog("Confirmar endereço", width="medium")
+def confirmar_casa(v, casas):
+    st.write("Você está selecionando:")
+    st.markdown(f"#### {rotulo_vertice(v, casas)}")
+    legenda_sn(v, casas)
+    st.write("É esse mesmo? Usar este endereço como:")
+    origem, destino, cancelar = st.columns(3)
+    if origem.button("Origem", icon=":material/trip_origin:", type="primary", width="stretch"):
+        st.session_state["_aplicar"] = ("origem", v)
+        st.rerun()
+    if destino.button("Destino", icon=":material/flag:", type="primary", width="stretch"):
+        st.session_state["_aplicar"] = ("destino", v)
+        st.rerun()
+    if cancelar.button("Cancelar", width="stretch"):
         st.rerun()
 
 
-def aplicar_clique(casas):
-    """Antes de desenhar os campos: põe o vértice clicado no campo certo (endereço ou ID)."""
-    v = st.session_state.pop("_destino_clicado", None)
-    if v is None:
-        return
-    if v.startswith("h"):
+def aplicar_confirmacao(casas):
+    """Antes de desenhar os campos: põe a casa confirmada no campo de origem ou de destino."""
+    papel, v = st.session_state.pop("_aplicar", (None, None))
+    if papel == "origem":
+        st.session_state["origem"] = v
+    elif papel == "destino":
         st.session_state["destino-forma"] = "Endereço"
-        st.session_state["destino-casa"] = int(v[1:])
-    else:
-        st.session_state["destino-forma"] = "ID do vértice"
-        st.session_state["destino-id"] = v
-    st.toast(f"Destino pelo clique: {rotulo_vertice(v, casas)}")
+        st.session_state["destino-casa"] = v
+    if papel:
+        st.toast(f"{papel.capitalize()} definida: {rotulo_vertice(v, casas)}")
+
+
+def com_saida_da_origem(grafos, arestas, rua_casa, origem):
+    """Casa como origem: como a loja (grafo.py), ela sai para os mesmos nós de rua que a ligam, com a mesma
+    distância e sem nível. Só para este cálculo; o grafo do grupo não é alterado."""
+    if origem == LOJA_ID:
+        return grafos, arestas
+    saida = rua_casa[rua_casa.v == origem]
+    novas = pd.DataFrame(dict(u=origem, v=saida.u.values, tipo="saída da casa", comprimento=saida.comprimento.values,
+                              inclinacao=float("nan"), nivel=None, multiplicador=1.0,
+                              peso=saida.comprimento.values)).set_index(["u", "v"])
+    grafos = {k: {**g, origem: list(zip(saida.u, saida.comprimento))} for k, g in grafos.items()}
+    return grafos, pd.concat([arestas, novas])
 
 
 def resumo_rota(rota, arestas):
@@ -170,24 +212,38 @@ def resumo_rota(rota, arestas):
 
 
 def desenhar_rota(m, modo, rota, arestas, coord, por_nivel=True):
-    """Rota com níveis: cada aresta na cor do seu nível. Rota só por distância: tracejada, numa cor só."""
-    grupo = folium.FeatureGroup("Rota com níveis" if por_nivel else "Rota só por distância").add_to(m)
-    for u, v in zip(rota, rota[1:]):
+    """Rota escolhida: linha azul tracejada e animada no sentido origem -> destino, com setas.
+    Rota só por distância (comparação): linha rosa fina contínua. Passe o mouse num trecho para ver os detalhes."""
+    grupo = folium.FeatureGroup("Rota" if por_nivel else "Rota só por distância").add_to(m)
+    pontos = [coord(v) for v in rota]
+    if por_nivel:
+        folium.PolyLine(pontos, color="white" if modo == SATELITE else "#0d1b2a", weight=11, opacity=0.6
+                        ).add_to(grupo)  # contorno, para a rota se destacar do fundo
+        plugins.AntPath(pontos, color=COR_ROTA, pulse_color=COR_ROTA_PULSO, weight=7, opacity=1,
+                        dash_array=[14, 18], delay=900).add_to(grupo)
+        linha = folium.PolyLine(pontos, opacity=0, weight=1).add_to(grupo)
+        plugins.PolyLineTextPath(linha, "      ➤      ", repeat=True, offset=5,
+                                 attributes={"fill": COR_ROTA, "font-size": "16", "font-weight": "bold"}).add_to(grupo)
+    else:
+        folium.PolyLine(pontos, color=COR_ROTA_DISTANCIA, weight=3, opacity=0.9).add_to(grupo)
+    for u, v in zip(rota, rota[1:]):  # trechos invisíveis, só para a dica ao passar o mouse
         a = arestas.loc[(u, v)]
-        pontos = [coord(u), coord(v)]
-        if por_nivel:
-            cor = COR_NIVEL.get(a.nivel, COR_SEM_NIVEL[modo])
-            inc = "" if pd.isna(a.inclinacao) else f", inclinação {a.inclinacao:+.1f}%"
-            nivel = a.nivel if isinstance(a.nivel, str) else "sem nível"
-            dica = f"{u} → {v}: {a.comprimento:.1f} m{inc} ({nivel}), peso {a.peso:.1f}"
-            folium.PolyLine(pontos, color="black", weight=10, opacity=0.5).add_to(grupo)  # contorno
-            folium.PolyLine(pontos, color=cor, weight=6, opacity=1, tooltip=dica).add_to(grupo)
-        else:
-            folium.PolyLine(pontos, color=COR_ROTA_DISTANCIA, weight=4, opacity=0.95, dash_array="8 8",
-                            tooltip=f"Rota só por distância: {u} → {v}, {a.comprimento:.1f} m").add_to(grupo)
+        inc = "" if pd.isna(a.inclinacao) else f", inclinação {a.inclinacao:+.1f}%"
+        nivel = a.nivel if isinstance(a.nivel, str) else "sem nível"
+        titulo = "" if por_nivel else "Rota só por distância: "
+        folium.PolyLine([coord(u), coord(v)], color=COR_ROTA, weight=14, opacity=0,
+                        tooltip=f"{titulo}{u} → {v}: {a.comprimento:.1f} m{inc} ({nivel}), peso {a.peso:.1f}"
+                        ).add_to(grupo)
 
 
-def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, destino, rota, rota_distancia, arestas,
+def marcador(m, ponto, papel, texto, cor, icone):
+    """Marcador com ícone e rótulo sempre visível ("Origem" / "Destino")."""
+    folium.Marker(ponto, icon=folium.Icon(color=cor, icon=icone, prefix="fa"),
+                  tooltip=folium.Tooltip(f"<b>{papel}</b><br>{texto}", permanent=True, direction="top",
+                                         offset=(0, -30))).add_to(m)
+
+
+def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota, rota_distancia, arestas,
                    etapa=lambda msg: None):
     """`etapa(msg)` é chamado a cada fase, para a interface mostrar o andamento."""
     etapa("Preparando o fundo do mapa…")
@@ -242,24 +298,26 @@ def construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, destino, 
     def coord(v):
         return coordenada(v, nos, casas, loja)
 
-    if rota:
-        etapa("Desenhando a rota…")
-        desenhar_rota(m, modo, rota, arestas, coord)
     if rota_distancia:
         desenhar_rota(m, modo, rota_distancia, arestas, coord, por_nivel=False)
+    if rota:
+        etapa("Tracejando a rota…")
+        desenhar_rota(m, modo, rota, arestas, coord)
 
-    etapa("Marcando a loja e o destino…")
-    folium.Marker(list(loja), tooltip=f"Origem: loja {LOJA_NOME}",
-                  icon=folium.Icon(color="green", icon="shopping-cart")).add_to(m)
+    etapa("Marcando a origem e o destino…")
+    if origem != LOJA_ID:  # a loja continua visível, discreta, quando não é a origem
+        folium.Marker(list(loja), tooltip=f"Loja {LOJA_NOME}",
+                      icon=folium.Icon(color="gray", icon="shopping-cart", prefix="fa")).add_to(m)
+    marcador(m, coord(origem), "Origem", rotulo_curto(origem, casas), "green",
+             "shopping-cart" if origem == LOJA_ID else "bicycle")
     if destino:
-        folium.Marker(coord(destino), tooltip=f"Destino: {rotulo_vertice(destino, casas)}",
-                      icon=folium.Icon(color="red", icon="flag")).add_to(m)
+        marcador(m, coord(destino), "Destino", rotulo_curto(destino, casas), "red", "flag-checkered")
 
     etapa("Ajustando o enquadramento…")
     if rota:
         pontos = [coord(v) for v in rota + (rota_distancia or [])]
         lats, lons = [p[0] for p in pontos], [p[1] for p in pontos]
-        m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(40, 40))
+        m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(80, 80))  # margem para os rótulos de origem e destino
     else:
         m.fit_bounds([[LAT_MIN, LON_MIN], [LAT_MAX, LON_MAX]])
     return m
@@ -291,19 +349,24 @@ def ajuda():
     st.markdown("""
 ### Como usar a interface
 
-**1. Escolha o destino** (barra lateral). A origem é sempre a loja (Luminarie Residence).
+**1. Escolha a origem e o destino** (barra lateral). A origem padrão é a loja (Luminarie Residence),
+mas pode ser qualquer endereço.
 - *Endereço*: um campo só, no formato "RUA, número · Bairro". Clique nele e digite parte do nome da rua,
-  o número ou o bairro para filtrar. A lista tem só os endereços que existem na base do IBGE (CNEFE 2022),
-  então não é possível escolher um endereço inexistente.
-- *ID do vértice*: digite o ID de qualquer vértice (h45 = casa 45, c104 = centro, e… = esquina).
-- *Clique no mapa*: clique sobre a casa (ponto laranja) ou o nó de rua de destino. O vértice mais próximo
-  do clique (até 25 m) vira o destino e o campo correspondente na barra lateral é preenchido sozinho.
+  o número ou o bairro para filtrar. A lista tem só os endereços que existem na base do IBGE (CNEFE 2022).
+- *ID do vértice* (só destino): digite o ID de qualquer vértice (h45 = casa 45, c104 = centro, e… = esquina).
+- *Clique no mapa*: clique sobre uma casa (ponto laranja). Abre uma janela mostrando o endereço da casa
+  clicada; confirme se ela será a **origem** ou o **destino**, ou cancele. Nada muda sem confirmar.
+  Se o clique cair longe de qualquer casa (mais de 20 m), aparece um aviso: aproxime o mapa e tente de novo.
 
-A melhor rota é calculada na hora pelo **Dijkstra do grupo** e desenhada no mapa, com cada trecho na cor
-do seu nível de dificuldade. Ao lado do mapa aparecem a distância, o custo e os metros em cada nível.
-Abaixo do mapa, "Passo a passo da rota" lista cada aresta com inclinação, nível e peso.
+A melhor rota é calculada na hora pelo **Dijkstra do grupo** e desenhada no mapa como uma **linha azul
+tracejada**, que se move e tem setas (➤) no sentido da origem para o destino. A origem tem um marcador verde
+(carrinho para a loja, bicicleta para uma casa) e o destino um marcador vermelho com bandeira, ambos com
+rótulo. Passe o mouse sobre um trecho da rota para ver distância, inclinação, nível e peso.
+Ao lado do mapa aparecem a distância, o custo e os metros em cada nível; abaixo, "Passo a passo da rota".
 
-**Comparar com a rota só por distância** (barra lateral) desenha, tracejada em rosa, a rota que ignora
+Quando a origem é uma casa, ela sai para os mesmos nós de rua que a ligam ao grafo, como a loja.
+
+**Comparar com a rota só por distância** (barra lateral) desenha, numa linha rosa fina, a rota que ignora
 os níveis (multiplicador 1,0 em tudo), para ver quando a dificuldade muda o caminho.
 
 **2. Escolha o fundo do mapa.**
@@ -329,11 +392,19 @@ endereço da casa, nível e peso de cada trecho da rota). O marcador verde é a 
 | Ponto roxo | Coordenada original do IBGE (camada "Ajuste das casas") |
 | Linha | **Trecho** de rua entre dois vértices |
 | Linha fina | **Aresta rua → casa**: liga o nó de rua à casa (só nesse sentido) |
-| Rota verde | Trecho **fácil**: descida ou plano, inclinação abaixo de 2% (peso = 0,9 × distância) |
-| Rota laranja | Trecho **moderado**: subida de 2% a 5% (peso = 1,0 × distância) |
-| Rota vermelha | Trecho **difícil**: subida acima de 5% (peso = 1,1 × distância) |
-| Rota branca/cinza | Saída da loja ou chegada na casa: sem nível (peso = distância) |
-| Rosa tracejado | Rota só por distância (comparação) |
+| Azul tracejado com setas ➤ | **Rota** escolhida, no sentido origem → destino |
+| Marcador verde | **Origem** (carrinho = loja, bicicleta = casa) |
+| Marcador vermelho com bandeira | **Destino** |
+| Marcador cinza | Loja, quando ela não é a origem |
+| Rosa fino | Rota só por distância (comparação) |
+
+### Níveis de dificuldade (na dica de cada trecho e no painel ao lado do mapa)
+| Nível | Critério | Peso |
+|---|---|---|
+| Fácil | Descida ou plano, inclinação abaixo de 2% | 0,9 × distância |
+| Moderado | Subida de 2% a 5% | 1,0 × distância |
+| Difícil | Subida acima de 5% | 1,1 × distância |
+| Sem nível | Saída da origem ou chegada na casa | distância |
 
 ### Como o peso é calculado
 Cada aresta tem peso **w(u, v) = d · m(nível(u, v))**, em que d é a distância em metros e m o multiplicador
@@ -366,9 +437,11 @@ def main():
     nos, trechos, casas, rua_casa, arestas, grafos, loja = carregar()
 
     with st.sidebar:
+        aplicar_confirmacao(casas)
+        st.info("Dica: **clique numa casa do mapa** para escolhê-la como origem ou destino.", icon=":material/touch_app:")
+        st.header("Origem")
+        origem = seletor_origem(casas)
         st.header("Destino")
-        st.caption(f"Origem fixa: loja **{LOJA_NOME}** ({LOJA_RUA.title()}, {LOJA_NUMERO}).")
-        aplicar_clique(casas)
         destino = seletor_destino(casas, grafos[True])
 
         st.header("Visualização")
@@ -384,11 +457,17 @@ def main():
             "ajuste": st.checkbox("Ajuste das casas (IBGE → lote)", False),
         }
 
+    # O clique no mapa já está guardado no estado do componente: tratá-lo aqui abre a confirmação
+    # na hora, sem esperar o mapa ser montado de novo.
+    chave_mapa = f"mapa-{modo}-{sorted(mostrar.items())}-{origem}-{destino}-{comparar}"
+    tratar_clique((st.session_state.get(chave_mapa) or {}).get("last_clicked"), casas)
+
+    grafos, arestas = com_saida_da_origem(grafos, arestas, rua_casa, origem)
     rota, custo, rota_dist = [], INF, None
-    if destino:
-        custo, rota = melhor_rota(grafos[True], LOJA_ID, destino)
+    if destino and destino != origem:
+        custo, rota = melhor_rota(grafos[True], origem, destino)
         if comparar and rota:
-            rota_dist = melhor_rota(grafos[False], LOJA_ID, destino)[1]
+            rota_dist = melhor_rota(grafos[False], origem, destino)[1]
 
     aba_mapa, aba_ajuda = st.tabs(["Mapa", "Ajuda"])
     with aba_ajuda:
@@ -397,9 +476,11 @@ def main():
         col_mapa, col_info = st.columns([4, 1])
         with col_info:
             if not destino:
-                st.info("Escolha um destino na barra lateral.")
+                st.info("Escolha um destino na barra lateral ou clicando numa casa do mapa.")
+            elif destino == origem:
+                st.warning("Origem e destino são o mesmo endereço.")
             elif not rota:
-                st.error("Não há rota da loja até esse destino.")
+                st.error("Não há rota da origem até esse destino.")
             else:
                 painel_rota(rota, custo, rota_dist, arestas)
             with st.expander("Números do grafo"):
@@ -408,12 +489,11 @@ def main():
 
         with col_mapa:
             with st.spinner("Montando o mapa…"):
-                mapa = construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, destino, rota,
+                mapa = construir_mapa(modo, nos, trechos, casas, rua_casa, mostrar, loja, origem, destino, rota,
                                       rota_dist, arestas)
             with st.spinner("Desenhando o mapa na tela…"):
-                saida = st_folium(mapa, use_container_width=True, height=650, returned_objects=["last_clicked"],
-                                  key=f"mapa-{modo}-{sorted(mostrar.items())}-{destino}-{comparar}")
-            tratar_clique((saida or {}).get("last_clicked"), nos, casas, destino)
+                st_folium(mapa, use_container_width=True, height=650, returned_objects=["last_clicked"],
+                          key=chave_mapa)
             if rota:
                 with st.expander("Passo a passo da rota"):
                     st.caption(f"{len(rota)} vértices: {' → '.join(rota)}")
